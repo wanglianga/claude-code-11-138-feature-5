@@ -193,6 +193,28 @@ tr:hover td { background: #f8faff; }
 .pill-group button { padding: 4px 10px; font-size: 12.5px; }
 .pill-group button.active { background: var(--primary); border-color: var(--primary); color: #fff; }
 
+.tab-nav { display: flex; gap: 4px; }
+.tab-nav button {
+  border: none; background: transparent; padding: 8px 14px;
+  border-radius: 8px; color: var(--muted); font-weight: 600;
+}
+.tab-nav button:hover:not(:disabled) { background: #eef2f8; color: var(--primary); }
+.tab-nav button.active { background: var(--chip); color: var(--primary-dark); }
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(120px, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+.stat {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #fafbfd;
+}
+.stat-num { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
 .file-icon { color: var(--muted); margin-right: 4px; }
 .small-text { font-size: 12.5px; }
 .right { text-align: right; }

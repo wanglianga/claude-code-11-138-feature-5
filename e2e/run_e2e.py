@@ -217,6 +217,155 @@ def main() -> int:
         call("POST", f"/api/jobs/{job2['id']}/cancel", expect=200)
         j2 = call("GET", f"/api/jobs/{job2['id']}")
         check("取消请求已持久登记", j2["cancel_requested"] is True)
+
+        print("== 13. 分卷外壳：建组与清单 ==")
+        group = call("POST", "/api/shells",
+                     {"archive_id": arc["archive_id"], "block_size": 128}, 200)
+        gid = group["group_id"]
+        check("五种角色各一卷", len(call("GET", f"/api/shells/{gid}")["volumes"]) == 5)
+        check("清单含源长/块长/条带数/组身份/源SHA",
+              all(group[k] for k in ("source_length", "block_size", "stripe_count",
+                                     "group_id", "source_sha256")))
+        vdir = WORKSPACE / "shells" / gid / "volumes"
+        vols_before = {p.name: p.read_bytes() for p in vdir.glob("*.zvol")}
+        check("五卷文件落盘", len(vols_before) == 5)
+
+        def wait_recovery(rid, want=("done", "failed", "cancelled"), timeout=30.0):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                rec = call("GET", f"/api/shells/{gid}/recoveries/{rid}")
+                if rec["status"] in want:
+                    return rec
+                time.sleep(0.2)
+            raise TimeoutError(f"恢复未进入 {want}")
+
+        print("== 14. 遮蔽演练：两类双块缺失 + 条带错位（不修改输入卷） ==")
+        masks = ([{"role": "d0", "stripes": [1]}, {"role": "d1", "stripes": [1]}]
+                 + [{"role": "d2", "stripes": [2]}, {"role": "p", "stripes": [2]}]
+                 + [{"role": "p", "stripes": [3]}, {"role": "q", "stripes": [3]}])
+        rec = call("POST", f"/api/shells/{gid}/recoveries",
+                   {"strategy": "stripe", "source": "original", "masks": masks}, 200)
+        rec = wait_recovery(rec["id"])
+        check("双数据块+数据校验+双校验+错位均恢复成功", rec["status"] == "done",
+              rec.get("error", ""))
+        rep = rec["report_json"]
+        check("逐块核验与源SHA-256全部通过",
+              rep["blocks_ok"] == rep["blocks_total"] and rep["source_sha256_ok"])
+        check("基础读取器判定候选可用", rep["zip_verdict"]["usable"] is True)
+        check("条带给出实际恢复方程", len(rep["stripes"][1]["equations"]) == 2
+              and "⊕" in rep["stripes"][1]["equations"][0])
+        vols_now = {p.name: p.read_bytes() for p in vdir.glob("*.zvol")}
+        check("模拟遮蔽不修改输入卷", vols_now == vols_before)
+        reg = call("POST", f"/api/shells/{gid}/recoveries/{rec['id']}/register", expect=200)
+        check("恢复候选登记为归档且条目数一致",
+              reg["file_count"] == arc["file_count"])
+
+        print("== 15. 三块不足与取消保源卷 ==")
+        rec = call("POST", f"/api/shells/{gid}/recoveries",
+                   {"strategy": "whole", "source": "original",
+                    "masks": [{"role": r, "stripes": [0]} for r in ("d0", "d1", "q")]}, 200)
+        rec = wait_recovery(rec["id"])
+        check("三块不足标资料不足", rec["status"] == "failed" and "资料不足" in rec["error"])
+        rec = call("POST", f"/api/shells/{gid}/recoveries",
+                   {"strategy": "stripe", "source": "original", "masks": [],
+                    "step_delay_ms": 120}, 200)
+        call("POST", f"/api/shells/{gid}/recoveries/{rec['id']}/cancel", expect=200)
+        rec = wait_recovery(rec["id"], want=("cancelled", "done"))
+        check("取消终态为已取消", rec["status"] == "cancelled", rec["status"])
+        vols_now = {p.name: p.read_bytes() for p in vdir.glob("*.zvol")}
+        check("取消保源卷", vols_now == vols_before)
+        check("取消不留候选半成品",
+              not list((WORKSPACE / "shells" / gid / "candidates").glob("*.partial")))
+
+        print("== 16. 演练区异常：截断/重复角色/异组卷/错误清单 ==")
+        call("POST", f"/api/shells/{gid}/drill/reset", expect=200)
+        call("POST", f"/api/shells/{gid}/drill/anomaly",
+             {"spec": {"type": "truncate", "role": "d1"}}, 200)
+        rec = call("POST", f"/api/shells/{gid}/recoveries",
+                   {"strategy": "whole", "source": "drill", "masks": []}, 200)
+        rec = wait_recovery(rec["id"])
+        reasons = [x for s in rec["report_json"]["stripes"] for x in s["reasons"].values()]
+        check("截断最后一块留明确原因且仍恢复",
+              rec["status"] == "done" and any("截断" in x for x in reasons))
+
+        call("POST", f"/api/shells/{gid}/drill/reset", expect=200)
+        call("POST", f"/api/shells/{gid}/drill/anomaly",
+             {"spec": {"type": "duplicate", "role": "d1"}}, 200)
+        rec = call("POST", f"/api/shells/{gid}/recoveries",
+                   {"strategy": "whole", "source": "drill", "masks": []}, 200)
+        rec = wait_recovery(rec["id"])
+        s0 = rec["report_json"]["stripes"][0]
+        check("重复角色冲突按擦除并留原因",
+              s0["roles"]["d1"] == "conflict" and "重复卷" in s0["reasons"]["d1"])
+
+        group2 = call("POST", "/api/shells",
+                      {"archive_id": arc2["archive_id"], "block_size": 128}, 200)
+        call("POST", f"/api/shells/{gid}/drill/reset", expect=200)
+        call("POST", f"/api/shells/{gid}/drill/anomaly",
+             {"spec": {"type": "foreign", "from_group": group2["group_id"],
+                       "role": "d1"}}, 200)
+        call("POST", f"/api/shells/{gid}/drill/anomaly",
+             {"spec": {"type": "drop", "role": "d1"}}, 200)
+        rec = call("POST", f"/api/shells/{gid}/recoveries",
+                   {"strategy": "whole", "source": "drill", "masks": []}, 200)
+        rec = wait_recovery(rec["id"])
+        s0 = rec["report_json"]["stripes"][0]
+        check("异组同名卷被排除不混入",
+              s0["roles"]["d1"] == "excluded" and "另一组" in s0["reasons"]["d1"])
+        check("异组卷在场仍字节级恢复本组源", rec["status"] == "done")
+
+        call("POST", f"/api/shells/{gid}/drill/reset", expect=200)
+        call("POST", f"/api/shells/{gid}/drill/anomaly",
+             {"spec": {"type": "manifest", "mode": "tamper"}}, 200)
+        rec = call("POST", f"/api/shells/{gid}/recoveries",
+                   {"strategy": "whole", "source": "drill", "masks": []}, 200)
+        rec = wait_recovery(rec["id"])
+        check("错误清单（绑定哈希不符）被拒绝",
+              rec["status"] == "failed"
+              and "清单" in rec["report_json"]["stripes"][0]["reasons"]["d0"])
+
+        print("== 17. 策略对比统计 ==")
+        cmp_r = call("POST", f"/api/shells/{gid}/compare",
+                     {"source": "original", "rounds": 10}, 200)
+        whole, stripe = (cmp_r["strategies"][k] for k in ("whole", "stripe"))
+        check("整卷策略重复读取量为 0", whole["repeated_read_bytes"] == 0)
+        check("逐条带策略重复读取量随轮数累积", stripe["repeated_read_bytes"] > 0)
+        check("整卷峰值工作字节随包增长并高于逐条带",
+              whole["max_peak_working_bytes"] > stripe["max_peak_working_bytes"])
+        check("逐条带读调用多于整卷",
+              stripe["total_read_calls"] > whole["total_read_calls"])
+        check("两种策略全部演练成功", whole["all_ok"] and stripe["all_ok"])
+
+        print("== 18. 重启：在跑恢复标记中断，半成品不拼到新组 ==")
+        rec = call("POST", f"/api/shells/{gid}/recoveries",
+                   {"strategy": "stripe", "source": "original", "masks": [],
+                    "step_delay_ms": 400}, 200)
+        rid_slow = rec["id"]
+        time.sleep(0.5)
+        server.send_signal(signal.SIGTERM)
+        server.wait(timeout=20)
+        server = start_server()
+        r = call("POST", "/api/auth/login", {"username": "demo", "password": "demo1234"}, 200)
+        globals()["TOKEN"] = r["token"]
+        rec = call("GET", f"/api/shells/{gid}/recoveries/{rid_slow}")
+        check("重启后在跑恢复标记为已中断", rec["status"] == "interrupted", rec["status"])
+        check("半成品候选已清理",
+              not list((WORKSPACE / "shells" / gid / "candidates").glob("*.partial")))
+        vols_now = {p.name: p.read_bytes() for p in vdir.glob("*.zvol")}
+        check("重启后源卷原样保留", vols_now == vols_before)
+        group3 = call("POST", "/api/shells",
+                      {"archive_id": arc["archive_id"], "block_size": 128}, 200)
+        recs3 = call("GET", f"/api/shells/{group3['group_id']}/recoveries")
+        check("新组不继承上一组任何恢复进度", recs3 == [])
+        rec = call("POST", f"/api/shells/{group3['group_id']}/recoveries",
+                   {"strategy": "whole", "source": "original", "masks": []}, 200)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            rec = call("GET", f"/api/shells/{group3['group_id']}/recoveries/{rec['id']}")
+            if rec["status"] != "running":
+                break
+            time.sleep(0.2)
+        check("新组独立恢复成功", rec["status"] == "done", rec.get("error", ""))
     finally:
         server.send_signal(signal.SIGTERM)
         try:

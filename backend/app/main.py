@@ -16,6 +16,8 @@ from pydantic import BaseModel, Field
 
 from .manager import JobManager, ManagerError
 from .samples import build_bad_zip, build_sample_zip, build_target_sample
+from .shell_manager import ShellManager
+from .volumes import ManifestError, ShellError
 from .zipreader import ZipRejectedError
 
 WORKSPACE = Path(os.environ.get("APP_WORKSPACE", "/data/workspace"))
@@ -34,6 +36,7 @@ DEFAULT_LIMITS = {
 }
 
 manager: JobManager | None = None
+shell_manager: ShellManager | None = None
 
 
 class LoginIn(BaseModel):
@@ -53,12 +56,16 @@ def require_auth(authorization: str | None = Header(default=None)) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global manager
+    global manager, shell_manager
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     manager = JobManager(WORKSPACE)
+    shell_manager = ShellManager(WORKSPACE, manager.db)
     summaries = manager.recover_on_startup()
     if summaries:
         print(f"[startup] 恢复处理: {summaries}")
+    shell_summaries = shell_manager.recover_on_startup()
+    if shell_summaries:
+        print(f"[startup] 分卷外壳恢复处理: {shell_summaries}")
     yield
     manager.db.close()
 
@@ -129,6 +136,18 @@ async def reject_handler(_request, exc: ZipRejectedError):
 async def manager_handler(_request, exc: ManagerError):
     return JSONResponse(status_code=409,
                         content={"error": "job_conflict", "detail": str(exc)})
+
+
+@app.exception_handler(ManifestError)
+async def manifest_handler(_request, exc: ManifestError):
+    return JSONResponse(status_code=422,
+                        content={"error": "bad_manifest", "detail": str(exc)})
+
+
+@app.exception_handler(ShellError)
+async def shell_handler(_request, exc: ShellError):
+    return JSONResponse(status_code=400,
+                        content={"error": "shell_error", "detail": str(exc)})
 
 
 @app.exception_handler(ValueError)
@@ -294,6 +313,102 @@ def recover_job(job_id: str):
 @app.get("/api/jobs/{job_id}/verify")
 def verify_job(job_id: str):
     return manager.verify_job(job_id)
+
+
+# ---------------- 分卷外壳（应用级，非标准多卷 ZIP） ----------------
+class ShellGroupIn(BaseModel):
+    archive_id: str
+    block_size: int = 65536
+
+
+class ShellRecoveryIn(BaseModel):
+    strategy: str = "whole"          # whole=整卷载入 / stripe=逐条带
+    source: str = "original"         # original=原始卷 / drill=演练接收区
+    masks: list[dict] = Field(default_factory=list)
+    step_delay_ms: int = 0           # 演练用：放慢每条带，便于观察取消/重启
+
+
+class ShellCompareIn(BaseModel):
+    source: str = "original"
+    rounds: int = 10
+
+
+class ShellAnomalyIn(BaseModel):
+    spec: dict
+
+
+@app.post("/api/shells")
+def shell_create(body: ShellGroupIn):
+    archive_path = manager._archive_path(body.archive_id)  # noqa: SLF001
+    names = {a["archive_id"]: a["filename"] for a in manager.list_archives()}
+    return shell_manager.create_group(
+        archive_path, names.get(body.archive_id, f"{body.archive_id}.zip"),
+        body.block_size)
+
+
+@app.get("/api/shells")
+def shell_list():
+    return shell_manager.list_groups()
+
+
+@app.get("/api/shells/{group_id}")
+def shell_detail(group_id: str):
+    return shell_manager.get_group(group_id)
+
+
+@app.post("/api/shells/{group_id}/recoveries")
+def shell_start_recovery(group_id: str, body: ShellRecoveryIn):
+    return shell_manager.start_recovery(
+        group_id, body.strategy, body.source, body.masks, body.step_delay_ms)
+
+
+@app.get("/api/shells/{group_id}/recoveries")
+def shell_list_recoveries(group_id: str):
+    return shell_manager.list_recoveries(group_id)
+
+
+@app.get("/api/shells/{group_id}/recoveries/{recovery_id}")
+def shell_get_recovery(group_id: str, recovery_id: str):
+    rec = shell_manager.get_recovery(recovery_id)
+    if rec["group_id"] != group_id:
+        raise HTTPException(404, "恢复作业不属于该组")
+    return rec
+
+
+@app.post("/api/shells/{group_id}/recoveries/{recovery_id}/cancel")
+def shell_cancel_recovery(group_id: str, recovery_id: str):
+    rec = shell_manager.get_recovery(recovery_id)
+    if rec["group_id"] != group_id:
+        raise HTTPException(404, "恢复作业不属于该组")
+    return shell_manager.cancel_recovery(recovery_id)
+
+
+@app.post("/api/shells/{group_id}/recoveries/{recovery_id}/register")
+def shell_register_candidate(group_id: str, recovery_id: str):
+    rec = shell_manager.get_recovery(recovery_id)
+    if rec["group_id"] != group_id:
+        raise HTTPException(404, "恢复作业不属于该组")
+    return shell_manager.register_candidate(recovery_id, manager.save_archive)
+
+
+@app.post("/api/shells/{group_id}/compare")
+def shell_compare(group_id: str, body: ShellCompareIn):
+    return shell_manager.compare(group_id, body.source, body.rounds)
+
+
+@app.post("/api/shells/{group_id}/drill/reset")
+def shell_drill_reset(group_id: str):
+    return shell_manager.drill_reset(group_id)
+
+
+@app.get("/api/shells/{group_id}/drill")
+def shell_drill_status(group_id: str):
+    return shell_manager.drill_status(group_id)
+
+
+@app.post("/api/shells/{group_id}/drill/anomaly")
+def shell_drill_anomaly(group_id: str, body: ShellAnomalyIn):
+    return shell_manager.drill_anomaly(group_id, body.spec)
 
 
 # ---------------- 前端静态资源（生产模式） ----------------

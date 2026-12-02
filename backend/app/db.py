@@ -35,6 +35,23 @@ CREATE TABLE IF NOT EXISTS job_events (
     level TEXT NOT NULL,
     message TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS shell_recoveries (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    input_fingerprint TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    source TEXT NOT NULL,
+    masks_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL,
+    progress_json TEXT NOT NULL DEFAULT '{}',
+    report_json TEXT NOT NULL DEFAULT 'null',
+    candidate_path TEXT,
+    error TEXT NOT NULL DEFAULT '',
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 

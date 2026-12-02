@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   api, clearToken, getToken, PHASE_LABELS, TRANSIENT_PHASES,
 } from "./api.js";
+import ShellPanel from "./ShellPanel.jsx";
 
 const TERMINAL = new Set([
   "committed", "failed", "cancelled", "rolled_back", "needs_manual_recovery",
@@ -87,11 +88,41 @@ const SAMPLE_KINDS = [
 
 export default function App() {
   const [user, setUser] = useState(() => (getToken() ? "session" : ""));
+  const [tab, setTab] = useState("workbench");
+  const [notice, setNotice] = useState(null);
+
+  const showNotice = useCallback((kind, text) => {
+    setNotice({ kind, text });
+    setTimeout(() => setNotice(null), 6000);
+  }, []);
+
   if (!user) return <Login onLogin={setUser} />;
-  return <Workbench username={user} onLogout={() => { clearToken(); setUser(""); }} />;
+  return (
+    <div>
+      <header className="app-header">
+        <h1>🗜️ ZIP 浏览与解压工作台</h1>
+        <nav className="tab-nav">
+          <button className={tab === "workbench" ? "active" : ""}
+                  onClick={() => setTab("workbench")}>解压工作台</button>
+          <button className={tab === "shell" ? "active" : ""}
+                  onClick={() => setTab("shell")}>分卷外壳</button>
+        </nav>
+        <div className="user">
+          <span>{user}</span>
+          <button className="small" onClick={() => { clearToken(); setUser(""); }}>退出登录</button>
+        </div>
+      </header>
+      <div className="layout">
+        {notice && banner(notice.kind, notice.text)}
+        {tab === "workbench"
+          ? <Workbench showNotice={showNotice} />
+          : <ShellPanel showNotice={showNotice} />}
+      </div>
+    </div>
+  );
 }
 
-function Workbench({ username, onLogout }) {
+function Workbench({ showNotice }) {
   const [archives, setArchives] = useState([]);
   const [targets, setTargets] = useState([]);
   const [jobs, setJobs] = useState([]);
@@ -100,7 +131,6 @@ function Workbench({ username, onLogout }) {
   const [targetTree, setTargetTree] = useState([]);
   const [jobId, setJobId] = useState("");
   const [job, setJob] = useState(null);
-  const [notice, setNotice] = useState(null);
   const [selected, setSelected] = useState(new Set());
   const [decisions, setDecisions] = useState({});
   const [limits, setLimits] = useState({
@@ -112,11 +142,6 @@ function Workbench({ username, onLogout }) {
   const [failAfter, setFailAfter] = useState(1);
   const [failRecovery, setFailRecovery] = useState(false);
   const uploadRef = useRef(null);
-
-  const showNotice = useCallback((kind, text) => {
-    setNotice({ kind, text });
-    setTimeout(() => setNotice(null), 6000);
-  }, []);
 
   const refreshAll = useCallback(async () => {
     const [a, t, j] = await Promise.all([api.archives(), api.targets(), api.jobs()]);
@@ -332,18 +357,7 @@ function Workbench({ username, onLogout }) {
 
   return (
     <div>
-      <header className="app-header">
-        <h1>🗜️ ZIP 浏览与解压工作台</h1>
-        <div className="user">
-          <span>{username}</span>
-          <button className="small" onClick={onLogout}>退出登录</button>
-        </div>
-      </header>
-
-      <div className="layout">
-        {notice && banner(notice.kind, notice.text)}
-
-        <section className="card">
+      <section className="card">
           <h2><span className="step-no">1</span>素材准备（全部生成在应用受管目录）</h2>
           <div className="row">
             {SAMPLE_KINDS.map(([k, label]) => (
@@ -657,7 +671,6 @@ function Workbench({ username, onLogout }) {
             </tbody>
           </table>
         </section>
-      </div>
     </div>
   );
 }

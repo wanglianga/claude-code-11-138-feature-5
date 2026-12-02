@@ -104,3 +104,6 @@ temp/
 *recording*.webm
 *recording*.mp4
 *trace*.jsonl
+
+# 本地开发数据
+backend/.dev-data/

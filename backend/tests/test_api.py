@@ -136,3 +136,93 @@ def test_upload_rejects_unsupported_zip(client):
     )
     assert r.status_code == 422
     assert r.json()["error"] == "unsupported_zip"
+
+
+def test_shell_api_lifecycle(client):
+    """分卷外壳接口：建组→遮蔽恢复→登记候选→对比→异常→历史。"""
+    import time
+
+    r = client.post("/api/archives/register-sample?kind=standard")
+    assert r.status_code == 200
+    archive_id = r.json()["archive_id"]
+
+    # 建组
+    r = client.post("/api/shells", json={"archive_id": archive_id, "block_size": 128})
+    assert r.status_code == 200
+    group = r.json()
+    gid = group["group_id"]
+    assert group["stripe_count"] >= 2
+    assert len(group["source_sha256"]) == 64
+
+    r = client.get("/api/shells")
+    assert any(g["group_id"] == gid for g in r.json())
+    r = client.get(f"/api/shells/{gid}")
+    assert len(r.json()["volumes"]) == 5
+
+    # 遮蔽恢复（两个数据块缺失，逐条带策略）
+    masks = [{"role": "d0", "stripes": [0]}, {"role": "d1", "stripes": [0]}]
+    r = client.post(f"/api/shells/{gid}/recoveries",
+                    json={"strategy": "stripe", "source": "original", "masks": masks})
+    assert r.status_code == 200
+    rid = r.json()["id"]
+    for _ in range(200):
+        rec = client.get(f"/api/shells/{gid}/recoveries/{rid}").json()
+        if rec["status"] != "running":
+            break
+        time.sleep(0.02)
+    assert rec["status"] == "done"
+    rep = rec["report_json"]
+    assert rep["ok"] and rep["source_sha256_ok"]
+    assert rep["zip_verdict"]["usable"]
+    assert rep["stripes"][0]["equations"]
+    assert rep["stats"]["peak_working_bytes"] > 0
+
+    # 候选登记为归档（交基础读取器）
+    r = client.post(f"/api/shells/{gid}/recoveries/{rid}/register")
+    assert r.status_code == 200
+    assert r.json()["file_count"] >= 7
+
+    # 三块不足 → 明确失败原因
+    masks3 = [{"role": r_, "stripes": [1]} for r_ in ("d0", "d1", "p")]
+    r = client.post(f"/api/shells/{gid}/recoveries",
+                    json={"strategy": "whole", "source": "original", "masks": masks3})
+    rid = r.json()["id"]
+    for _ in range(200):
+        rec = client.get(f"/api/shells/{gid}/recoveries/{rid}").json()
+        if rec["status"] != "running":
+            break
+        time.sleep(0.02)
+    assert rec["status"] == "failed"
+    assert "资料不足" in rec["error"]
+
+    # 策略对比
+    r = client.post(f"/api/shells/{gid}/compare",
+                    json={"source": "original", "rounds": 6})
+    assert r.status_code == 200
+    cmp = r.json()
+    assert cmp["strategies"]["whole"]["repeated_read_bytes"] == 0
+    assert cmp["strategies"]["stripe"]["repeated_read_bytes"] > 0
+
+    # 演练区异常：截断最后一块 → 恢复仍成功且留下明确原因
+    r = client.post(f"/api/shells/{gid}/drill/reset")
+    assert r.status_code == 200
+    r = client.post(f"/api/shells/{gid}/drill/anomaly",
+                    json={"spec": {"type": "truncate", "role": "d2"}})
+    assert r.status_code == 200
+    r = client.post(f"/api/shells/{gid}/recoveries",
+                    json={"strategy": "whole", "source": "drill", "masks": []})
+    rid = r.json()["id"]
+    for _ in range(200):
+        rec = client.get(f"/api/shells/{gid}/recoveries/{rid}").json()
+        if rec["status"] != "running":
+            break
+        time.sleep(0.02)
+    assert rec["status"] == "done"
+    reasons = [x for s in rec["report_json"]["stripes"]
+               for x in s["reasons"].values()]
+    assert any("截断" in x for x in reasons)
+
+    # 恢复历史绑定本组
+    r = client.get(f"/api/shells/{gid}/recoveries")
+    assert len(r.json()) >= 3
+    assert all(x["group_id"] == gid for x in r.json())

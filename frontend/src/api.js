@@ -76,6 +76,26 @@ export const api = {
   failInject: (id, payload) => request("POST", `/api/jobs/${id}/fail-inject`, payload),
   recover: (id) => request("POST", `/api/jobs/${id}/recover`),
   verify: (id) => request("GET", `/api/jobs/${id}/verify`),
+
+  // ---- 分卷外壳（应用级，非标准多卷 ZIP） ----
+  shellCreate: (archive_id, block_size) =>
+    request("POST", "/api/shells", { archive_id, block_size }),
+  shells: () => request("GET", "/api/shells"),
+  shell: (gid) => request("GET", `/api/shells/${gid}`),
+  shellRecover: (gid, payload) =>
+    request("POST", `/api/shells/${gid}/recoveries`, payload),
+  shellRecovery: (gid, rid) =>
+    request("GET", `/api/shells/${gid}/recoveries/${rid}`),
+  shellCancelRecovery: (gid, rid) =>
+    request("POST", `/api/shells/${gid}/recoveries/${rid}/cancel`),
+  shellRegister: (gid, rid) =>
+    request("POST", `/api/shells/${gid}/recoveries/${rid}/register`),
+  shellCompare: (gid, payload) =>
+    request("POST", `/api/shells/${gid}/compare`, payload),
+  shellDrillReset: (gid) => request("POST", `/api/shells/${gid}/drill/reset`),
+  shellDrill: (gid) => request("GET", `/api/shells/${gid}/drill`),
+  shellAnomaly: (gid, spec) =>
+    request("POST", `/api/shells/${gid}/drill/anomaly`, { spec }),
 };
 
 export const TRANSIENT_PHASES = new Set([
